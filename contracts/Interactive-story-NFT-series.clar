@@ -13,6 +13,12 @@
 (define-constant err-milestone-not-reached (err u109))
 (define-constant err-badge-already-claimed (err u110))
 (define-constant err-insufficient-achievements (err u111))
+(define-constant err-proposal-not-found (err u112))
+(define-constant err-proposal-already-voted (err u113))
+(define-constant err-proposal-expired (err u114))
+(define-constant err-insufficient-tokens (err u115))
+(define-constant err-proposal-not-approved (err u116))
+(define-constant err-invalid-proposal (err u117))
 
 (define-data-var next-token-id uint u1)
 (define-data-var next-chapter-id uint u1)
@@ -22,6 +28,10 @@
 (define-data-var next-badge-id uint u1)
 (define-data-var story-milestones-unlocked uint u0)
 (define-data-var achievement-bonus-multiplier uint u150)
+(define-data-var next-proposal-id uint u1)
+(define-data-var min-proposal-tokens uint u3)
+(define-data-var proposal-voting-period uint u1440)
+(define-data-var proposal-approval-threshold uint u5000)
 
 (define-map token-owners uint principal)
 (define-map token-metadata uint {title: (string-ascii 64), chapter: uint, minted-at: uint})
@@ -74,6 +84,28 @@
     owner: (optional principal),
     minted: bool
 })
+
+(define-map chapter-proposals uint {
+    proposer: principal,
+    title: (string-ascii 128),
+    description: (string-ascii 512),
+    options: (list 4 (string-ascii 256)),
+    voting-duration: uint,
+    votes-for: uint,
+    votes-against: uint,
+    total-voters: uint,
+    status: (string-ascii 16),
+    proposed-at: uint,
+    voting-end: uint,
+    approved-at: uint,
+    converted-chapter-id: (optional uint)
+})
+
+(define-map proposal-votes {proposal-id: uint, voter: principal} {vote-for: bool, weight: uint})
+
+(define-map user-proposals-count principal uint)
+
+(define-map proposal-rewards uint {proposer-bonus: uint, nft-reward: bool, revenue-share-boost: uint})
 
 (define-public (mint-nft (recipient principal) (title (string-ascii 64)))
     (let ((token-id (var-get next-token-id)))
@@ -297,6 +329,194 @@
     )
 )
 
+(define-public (propose-chapter
+    (title (string-ascii 128))
+    (description (string-ascii 512))
+    (options (list 4 (string-ascii 256)))
+    (voting-duration uint)
+)
+    (let (
+        (proposal-id (var-get next-proposal-id))
+        (proposer-tokens (get-user-token-count tx-sender))
+        (min-tokens (var-get min-proposal-tokens))
+        (voting-period (var-get proposal-voting-period))
+    )
+        (asserts! (>= proposer-tokens min-tokens) err-insufficient-tokens)
+        (asserts! (>= (len options) u2) err-invalid-option)
+        (asserts! (> voting-duration u0) err-invalid-proposal)
+        (asserts! (<= voting-duration u10000) err-invalid-proposal)
+        
+        (map-set chapter-proposals proposal-id {
+            proposer: tx-sender,
+            title: title,
+            description: description,
+            options: options,
+            voting-duration: voting-duration,
+            votes-for: u0,
+            votes-against: u0,
+            total-voters: u0,
+            status: "pending",
+            proposed-at: stacks-block-height,
+            voting-end: (+ stacks-block-height voting-period),
+            approved-at: u0,
+            converted-chapter-id: none
+        })
+        
+        (map-set user-proposals-count tx-sender 
+            (+ (default-to u0 (map-get? user-proposals-count tx-sender)) u1))
+        
+        (var-set next-proposal-id (+ proposal-id u1))
+        (ok proposal-id)
+    )
+)
+
+(define-public (vote-on-proposal (proposal-id uint) (vote-for bool))
+    (let (
+        (proposal (unwrap! (map-get? chapter-proposals proposal-id) err-proposal-not-found))
+        (voter-tokens (get-user-token-count tx-sender))
+        (vote-key {proposal-id: proposal-id, voter: tx-sender})
+    )
+        (asserts! (> voter-tokens u0) err-not-token-owner)
+        (asserts! (is-eq (get status proposal) "pending") err-proposal-expired)
+        (asserts! (< stacks-block-height (get voting-end proposal)) err-proposal-expired)
+        (asserts! (is-none (map-get? proposal-votes vote-key)) err-proposal-already-voted)
+        
+        (let (
+            (new-votes-for (if vote-for (+ (get votes-for proposal) voter-tokens) (get votes-for proposal)))
+            (new-votes-against (if vote-for (get votes-against proposal) (+ (get votes-against proposal) voter-tokens)))
+            (new-total-voters (+ (get total-voters proposal) u1))
+        )
+            (map-set proposal-votes vote-key {vote-for: vote-for, weight: voter-tokens})
+            (map-set chapter-proposals proposal-id (merge proposal {
+                votes-for: new-votes-for,
+                votes-against: new-votes-against,
+                total-voters: new-total-voters
+            }))
+            (ok true)
+        )
+    )
+)
+
+(define-public (approve-proposal (proposal-id uint))
+    (let (
+        (proposal (unwrap! (map-get? chapter-proposals proposal-id) err-proposal-not-found))
+        (total-votes (+ (get votes-for proposal) (get votes-against proposal)))
+        (approval-threshold (var-get proposal-approval-threshold))
+        (approval-percentage (if (> total-votes u0)
+            (/ (* (get votes-for proposal) u10000) total-votes)
+            u0))
+    )
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (is-eq (get status proposal) "pending") err-proposal-expired)
+        (asserts! (>= stacks-block-height (get voting-end proposal)) err-voting-closed)
+        (asserts! (>= approval-percentage approval-threshold) err-proposal-not-approved)
+        
+        (map-set chapter-proposals proposal-id (merge proposal {
+            status: "approved",
+            approved-at: stacks-block-height
+        }))
+        
+        (let ((reward-multiplier (calculate-proposal-reward-multiplier proposal)))
+            (map-set proposal-rewards proposal-id {
+                proposer-bonus: reward-multiplier,
+                nft-reward: (>= approval-percentage u7500),
+                revenue-share-boost: (/ reward-multiplier u10)
+            })
+            (ok true)
+        )
+    )
+)
+
+(define-public (reject-proposal (proposal-id uint))
+    (let ((proposal (unwrap! (map-get? chapter-proposals proposal-id) err-proposal-not-found)))
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (is-eq (get status proposal) "pending") err-proposal-expired)
+        (asserts! (>= stacks-block-height (get voting-end proposal)) err-voting-closed)
+        
+        (map-set chapter-proposals proposal-id (merge proposal {status: "rejected"}))
+        (ok true)
+    )
+)
+
+(define-public (convert-proposal-to-chapter (proposal-id uint))
+    (let (
+        (proposal (unwrap! (map-get? chapter-proposals proposal-id) err-proposal-not-found))
+        (chapter-id (var-get next-chapter-id))
+    )
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (is-eq (get status proposal) "approved") err-proposal-not-approved)
+        (asserts! (is-none (get converted-chapter-id proposal)) err-invalid-proposal)
+        
+        (map-set chapters chapter-id {
+            title: (get title proposal),
+            description: (get description proposal),
+            options: (get options proposal),
+            voting-end: (+ stacks-block-height (get voting-duration proposal)),
+            total-votes: u0,
+            option-votes: (list u0 u0 u0 u0),
+            winner: none,
+            created-by: (get proposer proposal)
+        })
+        
+        (map-set chapter-proposals proposal-id (merge proposal {
+            converted-chapter-id: (some chapter-id)
+        }))
+        
+        (var-set next-chapter-id (+ chapter-id u1))
+        (ok chapter-id)
+    )
+)
+
+(define-public (claim-proposal-reward (proposal-id uint))
+    (let (
+        (proposal (unwrap! (map-get? chapter-proposals proposal-id) err-proposal-not-found))
+        (reward-info (unwrap! (map-get? proposal-rewards proposal-id) err-achievement-locked))
+    )
+        (asserts! (is-eq tx-sender (get proposer proposal)) err-not-token-owner)
+        (asserts! (is-eq (get status proposal) "approved") err-proposal-not-approved)
+        (asserts! (is-some (get converted-chapter-id proposal)) err-invalid-proposal)
+        
+        (let (
+            (bonus-amount (* (get proposer-bonus reward-info) u100000))
+            (revenue-boost (get revenue-share-boost reward-info))
+        )
+            (try! (as-contract (stx-transfer? bonus-amount tx-sender (get proposer proposal))))
+            
+            (if (get nft-reward reward-info)
+                (begin
+                    (let ((reward-token-id (var-get next-token-id)))
+                        (try! (nft-mint? story-nft reward-token-id (get proposer proposal)))
+                        (map-set token-owners reward-token-id (get proposer proposal))
+                        (map-set token-metadata reward-token-id {
+                            title: "Story Creator Badge",
+                            chapter: u9999,
+                            minted-at: stacks-block-height
+                        })
+                        (var-set next-token-id (+ reward-token-id u1))
+                        (ok true)
+                    )
+                )
+                (ok true)
+            )
+        )
+    )
+)
+
+(define-public (set-proposal-parameters (min-tokens uint) (voting-period uint) (approval-threshold uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (> min-tokens u0) err-invalid-proposal)
+        (asserts! (> voting-period u0) err-invalid-proposal)
+        (asserts! (<= approval-threshold u10000) err-invalid-proposal)
+        (asserts! (>= approval-threshold u5000) err-invalid-proposal)
+        
+        (var-set min-proposal-tokens min-tokens)
+        (var-set proposal-voting-period voting-period)
+        (var-set proposal-approval-threshold approval-threshold)
+        (ok true)
+    )
+)
+
 (define-read-only (get-token-owner (token-id uint))
     (ok (nft-get-owner? story-nft token-id))
 )
@@ -379,6 +599,41 @@
     )
         (/ (* base-tokens bonus-multiplier) u100)
     )
+)
+
+(define-read-only (get-proposal (proposal-id uint))
+    (map-get? chapter-proposals proposal-id)
+)
+
+(define-read-only (get-proposal-vote (proposal-id uint) (voter principal))
+    (map-get? proposal-votes {proposal-id: proposal-id, voter: voter})
+)
+
+(define-read-only (get-user-proposals-count (user principal))
+    (default-to u0 (map-get? user-proposals-count user))
+)
+
+(define-read-only (get-proposal-reward (proposal-id uint))
+    (map-get? proposal-rewards proposal-id)
+)
+
+(define-read-only (get-proposal-stats)
+    {
+        next-proposal-id: (var-get next-proposal-id),
+        min-proposal-tokens: (var-get min-proposal-tokens),
+        proposal-voting-period: (var-get proposal-voting-period),
+        proposal-approval-threshold: (var-get proposal-approval-threshold)
+    }
+)
+
+(define-read-only (calculate-proposal-support-percentage (proposal-id uint))
+    (match (map-get? chapter-proposals proposal-id)
+        proposal
+        (let ((total-votes (+ (get votes-for proposal) (get votes-against proposal))))
+            (if (> total-votes u0)
+                (/ (* (get votes-for proposal) u10000) total-votes)
+                u0))
+        u0)
 )
 
 (define-private (check-token-ownership (token-id uint) (data {user: principal, count: uint}))
@@ -487,4 +742,17 @@
             (if (is-eq achievement-type "vote-master")
                 (>= (get total-votes stats) min-level)
                 false)))
+)
+
+(define-private (calculate-proposal-reward-multiplier (proposal {proposer: principal, title: (string-ascii 128), description: (string-ascii 512), options: (list 4 (string-ascii 256)), voting-duration: uint, votes-for: uint, votes-against: uint, total-voters: uint, status: (string-ascii 16), proposed-at: uint, voting-end: uint, approved-at: uint, converted-chapter-id: (optional uint)}))
+    (let (
+        (total-votes (+ (get votes-for proposal) (get votes-against proposal)))
+        (participation-score (/ (get total-voters proposal) u10))
+        (support-score (if (> total-votes u0)
+            (/ (* (get votes-for proposal) u10) total-votes)
+            u0))
+        (base-reward u10)
+    )
+        (+ base-reward participation-score support-score)
+    )
 )
